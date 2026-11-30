@@ -499,7 +499,7 @@ function scorePage(p,want,year){
 }
 /* Find the game's Wikipedia article, then its verified Steam ID from Wikidata.
    Returns a list of image URLs to try in order, or null. */
-async function findCover(title,appid,year){
+async function findWikiPage(title,year){
   const want=norm(title), base=title.split(/\s*[:–—]\s*|\s+-\s+/)[0].trim();
   let best=null,bs=-99;
   const consider=pages=>pages.forEach(p=>{const sc=scorePage(p,want,year); if(sc>bs){bs=sc;best=p;}});
@@ -511,7 +511,12 @@ async function findCover(title,appid,year){
     if(bs<6) consider(await wikiQuery('generator=search&gsrlimit=8&gsrsearch='+encodeURIComponent(`${title}${year?' '+year:''} video game`)));
     if(bs<4.5 && base!==title) consider(await wikiQuery('generator=search&gsrlimit=8&gsrsearch='+encodeURIComponent(`${base} video game`)));
   }catch(e){}
-  let steam=null, wiki=bs>=4.5?best:null;
+  return bs>=4.5?best:null;
+}
+async function findCover(title,appid,year){
+  const want=norm(title);
+  let steam=null, wiki=await findWikiPage(title,year);
+  if(wiki) meta(want).wikiPage=wiki.pageid;
   if(wiki?.pageprops?.wikibase_item){
     try{ const qid=wiki.pageprops.wikibase_item;
       const w=await (await fetch(`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=claims&format=json&origin=*`)).json();
@@ -631,7 +636,24 @@ function ukPrice(usd,rate){
   for(let n=Math.max(0,Math.floor(v)-1);n<=Math.floor(v)+1;n++) for(const e of steps){const c=n+e; if(c>0&&(best===null||Math.abs(c-v)<Math.abs(best-v)))best=c;}
   return Math.round(best*100)/100;
 }
+/* Is this game free to play? Read the opening paragraph of its Wikipedia article. */
+async function checkFree(key,title){
+  const m=meta(key);
+  let pid=m.wikiPage;
+  if(!pid){ const w=await findWikiPage(title,m.year); if(!w) return false; pid=m.wikiPage=w.pageid; }
+  const j=await (await fetch(`https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&prop=extracts&exintro=1&explaintext=1&pageids=${pid}`)).json();
+  const txt=(Object.values(j.query?.pages||{})[0]?.extract||'').replace(/\s+/g,' ');
+  // "X is a (2020) free-to-play ..." / "the game went/became free-to-play"
+  const sents=txt.split(/(?<=\.) /), first=norm(title.split(/\s+/)[0]);
+  const isRe=/\b(is|was) (an? )?(\d{4} )?([\w-]+ ){0,2}free[- ]to[- ]play\b/i;
+  // a sentence about the game itself (starts with its name, or the first two sentences) that calls it free-to-play
+  const isF2P=sents.some((x,i)=>(i<2||norm(x.split(/\s+/)[0])===first||/^the game\b/i.test(x))&&isRe.test(x))
+    || /\b(went|became|transitioned to|switched to|moved to|relaunched as|converted to|changed to|made) (a )?free[- ]to[- ]play\b/i.test(txt);
+  const notNow=/\b(no longer|ceased to be|stopped being) free[- ]to[- ]play\b|\bshut down\b|\bservers? (were|was) (shut|closed)/i.test(txt);
+  return isF2P&&!notNow;
+}
 async function lookupPrice(key,title){
+  try{ if(await checkFree(key,title)) return {rrp:0,free:true,at:Date.now()}; }catch(e){}
   const m=meta(key), sid=m.steamId||m.appid;
   let list=[];
   if(sid){ try{ list=await (await fetch(`https://www.cheapshark.com/api/1.0/games?steamAppID=${encodeURIComponent(sid)}`)).json(); }catch(e){} }
@@ -652,15 +674,16 @@ async function showPrice(key,title){
   const el=$('#mPrice'); if(!el) return;
   const m=meta(key);
   if(m.priceManual!=null){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Click to change" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>${m.priceManual===0?'Free':'£'+m.priceManual.toFixed(2)}</b></button><span class="src">Set by you. Click to change.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
-  const fresh=m.price&&m.price.v===2&&Date.now()-m.price.at<3*864e5;
+  const fresh=m.price&&m.price.v===3&&Date.now()-m.price.at<3*864e5;
   if(!fresh){ el.innerHTML='<span class="muted" style="display:inline-flex;gap:8px;align-items:center"><span class="spin"></span> Looking up price…</span>';
-    try{ m.price={...(await lookupPrice(key,title)),v:2}; save(); }catch(e){ if(el.isConnected) el.innerHTML='<span class="muted">Couldn\'t load the price right now.</span>'; return; } }
+    try{ m.price={...(await lookupPrice(key,title)),v:3}; save(); }catch(e){ if(el.isConnected) el.innerHTML='<span class="muted">Couldn\'t load the price right now.</span>'; return; } }
   if(!el.isConnected||$('#mTitle')?.textContent!==title) return;
   const p=m.price, rate=await usdToGbp();
   if(p.none||p.rrp==null){ el.innerHTML='<span class="muted">No price found.</span> <button class="btn ghost sm" id="mPriceEdit">Set price</button>'; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
   const usd=v=>v===0?'Free':'$'+v.toFixed(2);
   const main=p.rrp===0?'Free':rate?'£'+ukPrice(p.rrp,rate).toFixed(2):usd(p.rrp);
   let h=`<button class="rrp" id="mPriceEdit" title="Wrong? Click to set it yourself" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>${main}</b></button>`;
+  if(p.free){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Wrong? Click to set it yourself" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>Free to play</b></button><span class="src">Wikipedia lists it as free-to-play.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
   h+=`<span class="src">${rate&&p.rrp>0?`Estimated UK price, based on the US price (${usd(p.rrp)}) from <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>. UK store prices can differ.`:`Price via <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>.`}</span>`;
   el.innerHTML=h; $('#mPriceEdit').onclick=()=>editPrice(key,title);
 }
