@@ -115,6 +115,12 @@ select option{background:#151821}
 .iconrow{display:flex;align-items:center;gap:12px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:rgba(0,0,0,.2)}
 .iconrow .nm{flex:1;font-weight:600;font-size:14px}
 
+.worth{margin-top:34px;display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:18px 22px;border-radius:var(--r);background:linear-gradient(135deg,rgba(139,123,255,.12),rgba(255,93,143,.07));border:1px solid rgba(139,123,255,.25)}
+.worth .lbl{font-size:11.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.worth .big{font-family:"Space Grotesk",Inter,system-ui,sans-serif;font-size:32px;font-weight:700;line-height:1.1}
+.worth .side{margin-left:auto;text-align:right;font-size:13px;color:var(--muted);line-height:1.6}
+.worth .side b{color:var(--text)}
+@media(max-width:700px){.worth .side{margin-left:0;text-align:left}}
 .empty{text-align:center;padding:70px 20px;color:var(--muted);border:1px dashed var(--line2);border-radius:var(--r)}
 .empty h2{color:var(--text);margin-bottom:8px}
 
@@ -255,6 +261,7 @@ kbd{font:600 12px Inter;background:rgba(255,255,255,.08);border:1px solid var(--
   </div>
   <div class="pills" id="pills"></div>
   <div class="grid" id="grid"></div>
+  <div class="worth hidden" id="worth"></div>
 </section>
 
 <!-- IMPORT -->
@@ -565,6 +572,7 @@ function groups(){
 }
 const statusOf=k=>db.meta[k]?.status||'backlog';
 function renderLibrary(){
+  queueAllPrices();
   const all=groups();
   $('#stats').innerHTML=[[all.length,'games'],[db.games.length,'copies'],[db.accounts.length,'accounts']]
     .map(([n,l])=>`<div class="stat"><b>${n}</b><span>${l}</span></div>`).join('');
@@ -670,13 +678,65 @@ async function lookupPrice(key,title){
   const best=deals.slice().sort((a,b)=>parseFloat(a.price)-parseFloat(b.price))[0];
   return {rrp, best:best?{price:parseFloat(best.price),store:best.storeID,dealID:best.dealID}:null, name:d.info?.title||hit.external, at:Date.now()};
 }
+const priceFresh=m=>m.price&&m.price.v===3&&Date.now()-m.price.at<3*864e5;
+const pricePending=new Map();
+function fetchPrice(key,title){ // one lookup per game at a time, shared by the panel and the background queue
+  const m=meta(key);
+  if(m.priceManual!=null||priceFresh(m)) return Promise.resolve();
+  if(!pricePending.has(key)) pricePending.set(key,lookupPrice(key,title).then(r=>{meta(key).price={...r,v:3};save();}).finally(()=>{pricePending.delete(key);scheduleWorth();}));
+  return pricePending.get(key);
+}
+/* £ value of one game, or null if unknown */
+function gbpValue(key,rate){
+  const m=db.meta[key]||{};
+  if(m.priceManual!=null) return m.priceManual;
+  const p=m.price; if(!p||p.v!==3) return null;
+  if(p.free) return 0;
+  if(p.none||p.rrp==null) return null;
+  if(p.rrp===0) return 0;
+  return rate?ukPrice(p.rrp,rate):null;
+}
+let bgQueue=[], bgRunning=0;
+function queueAllPrices(){
+  const seen=new Set(bgQueue.map(x=>x.key));
+  for(const g of groups()){ const m=meta(g.key); if(m.priceManual==null&&!priceFresh(m)&&!seen.has(g.key)) bgQueue.push({key:g.key,title:g.title}); }
+  pumpPrices();
+}
+function pumpPrices(){
+  while(bgRunning<2&&bgQueue.length){
+    const j=bgQueue.shift(); bgRunning++;
+    fetchPrice(j.key,j.title).catch(()=>{}).finally(()=>setTimeout(()=>{bgRunning--;pumpPrices();},350));
+  }
+  scheduleWorth();
+}
+let worthT;
+function scheduleWorth(){ clearTimeout(worthT); worthT=setTimeout(renderWorth,150); }
+async function renderWorth(){
+  const el=$('#worth'); if(!el) return;
+  const all=groups(); if(!all.length){ el.classList.add('hidden'); return; }
+  const rate=await usdToGbp();
+  let total=0, unique=0, priced=0, unknown=0, free=0;
+  for(const g of all){
+    const v=gbpValue(g.key,rate);
+    if(v===null){ unknown++; continue; }
+    priced++; if(v===0) free++;
+    unique+=v; total+=v*g.copies.length;
+  }
+  const busy=bgQueue.length+pricePending.size;
+  const fmt=v=>'£'+v.toLocaleString('en-GB',{minimumFractionDigits:2,maximumFractionDigits:2});
+  el.classList.remove('hidden');
+  el.innerHTML=`<div><div class="lbl">Total library value</div><div class="big">${fmt(total)}</div></div>
+    <div class="side">${busy?`<span style="display:inline-flex;gap:7px;align-items:center"><span class="spin"></span> Pricing ${busy} more game${busy===1?'':'s'}…</span><br>`:''}
+      <b>${priced}</b> of ${all.length} games priced${free?` · ${free} free`:''}${unknown&&!busy?` · ${unknown} unknown`:''}
+      ${total!==unique?`<br>${fmt(unique)} counting each game once`:''}
+      <br><span style="font-size:11.5px">Estimated UK RRPs. Open a game to fix its price.</span></div>`;
+}
 async function showPrice(key,title){
   const el=$('#mPrice'); if(!el) return;
   const m=meta(key);
   if(m.priceManual!=null){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Click to change" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>${m.priceManual===0?'Free':'£'+m.priceManual.toFixed(2)}</b></button><span class="src">Set by you. Click to change.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
-  const fresh=m.price&&m.price.v===3&&Date.now()-m.price.at<3*864e5;
-  if(!fresh){ el.innerHTML='<span class="muted" style="display:inline-flex;gap:8px;align-items:center"><span class="spin"></span> Looking up price…</span>';
-    try{ m.price={...(await lookupPrice(key,title)),v:3}; save(); }catch(e){ if(el.isConnected) el.innerHTML='<span class="muted">Couldn\'t load the price right now.</span>'; return; } }
+  if(!priceFresh(m)){ el.innerHTML='<span class="muted" style="display:inline-flex;gap:8px;align-items:center"><span class="spin"></span> Looking up price…</span>';
+    try{ await fetchPrice(key,title); }catch(e){ if(el.isConnected) el.innerHTML='<span class="muted">Couldn\'t load the price right now.</span>'; return; } }
   if(!el.isConnected||$('#mTitle')?.textContent!==title) return;
   const p=m.price, rate=await usdToGbp();
   if(p.none||p.rrp==null){ el.innerHTML='<span class="muted">No price found.</span> <button class="btn ghost sm" id="mPriceEdit">Set price</button>'; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
@@ -695,7 +755,7 @@ function editPrice(key,title){
   if(t===''){ delete m.priceManual; delete m.price; }
   else if(t==='free'||t==='0'){ m.priceManual=0; }
   else { const n=parseFloat(t); if(!(n>0)) return toast('That doesn\'t look like a price'); m.priceManual=Math.round(n*100)/100; }
-  save(); showPrice(key,title);
+  save(); showPrice(key,title); scheduleWorth();
 }
 function openGame(key){
   const g=groups().find(x=>x.key===key); if(!g) return closeModal();
