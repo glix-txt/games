@@ -195,7 +195,15 @@ kbd{font:600 12px Inter;background:rgba(255,255,255,.08);border:1px solid var(--
 .sheet .side .cover{box-shadow:0 20px 50px rgba(0,0,0,.6)}
 .sheet .body{padding:26px 26px 26px 6px}
 @media(max-width:700px){.sheet .body{padding:0 22px 22px}}
-.sheet h2{font-size:28px;line-height:1.1;margin-bottom:18px;padding-right:30px}
+.sheet h2{font-size:28px;line-height:1.1;margin-bottom:12px;padding-right:30px}
+.price{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin-bottom:20px;min-height:30px;font-size:13.5px}
+.price .rrp{display:inline-flex;align-items:baseline;gap:6px;background:rgba(255,255,255,.06);border:1px solid var(--line2);border-radius:10px;padding:5px 11px}
+.price .rrp b{font-family:"Space Grotesk",Inter,system-ui,sans-serif;font-size:17px}
+.price .lbl{font-size:10.5px;font-weight:800;letter-spacing:.08em;text-transform:uppercase;color:var(--muted)}
+.price .deal{display:inline-flex;align-items:center;gap:6px;color:var(--ok);background:rgba(91,227,143,.08);border:1px solid rgba(91,227,143,.25);border-radius:10px;padding:5px 11px;text-decoration:none;font-weight:600}
+.price .deal:hover{background:rgba(91,227,143,.15)}
+.price .src{font-size:11.5px;color:var(--dim);width:100%}
+.price .src a{color:var(--dim)}
 .x{position:absolute;top:14px;right:14px;width:34px;height:34px;border-radius:50%;border:1px solid var(--line2);background:rgba(255,255,255,.05);cursor:pointer;font-size:18px;z-index:2}
 .seg{display:flex;gap:4px;flex-wrap:wrap;margin-bottom:22px}
 .seg button{border:1px solid var(--line2);background:transparent;color:var(--muted);padding:6px 12px;border-radius:9px;font-weight:600;font-size:13px;cursor:pointer}
@@ -512,7 +520,7 @@ async function findCover(title,appid,year){
       steam=pref?.mainsnak?.datavalue?.value||null; }catch(e){}
   }
   const out=[];
-  if(steam) out.push(...steamArt(steam));
+  if(steam){ out.push(...steamArt(steam)); meta(want).steamId=steam; }
   if(wiki?.thumbnail) out.push(wiki.thumbnail.source);
   if(appid && String(appid)!==String(steam)) out.push(...steamArt(appid));   // the AI's guess, tried last
   return out.length?out:null;
@@ -605,6 +613,43 @@ $('#selDel').onclick=()=>{
   db.games=db.games.filter(g=>!selected.has(norm(g.title)||g.title.toLowerCase()));const n=selected.size;save();setSelecting(false);render();toast(`Deleted ${n} game${n===1?'':'s'}`);};
 
 /* game detail */
+/* ---------- prices (CheapShark: free, no key, PC stores, USD) ---------- */
+let storeNames=null, gbpRate=null;
+async function csStores(){ if(storeNames) return storeNames; try{ const j=await (await fetch('https://www.cheapshark.com/api/1.0/stores')).json(); storeNames=Object.fromEntries(j.map(x=>[x.storeID,x.storeName])); }catch(e){ storeNames={}; } return storeNames; }
+async function usdToGbp(){ if(gbpRate!==null) return gbpRate;
+  for(const u of ['https://api.frankfurter.dev/v1/latest?from=USD&to=GBP','https://api.frankfurter.app/latest?from=USD&to=GBP']){
+    try{ const j=await (await fetch(u)).json(); if(j.rates?.GBP){ gbpRate=j.rates.GBP; return gbpRate; } }catch(e){} }
+  gbpRate=0; return 0; }
+async function lookupPrice(key,title){
+  const m=meta(key), sid=m.steamId||m.appid;
+  let list=[];
+  if(sid){ try{ list=await (await fetch(`https://www.cheapshark.com/api/1.0/games?steamAppID=${encodeURIComponent(sid)}`)).json(); }catch(e){} }
+  if(!list.length){ list=await (await fetch(`https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(title)}&limit=10`)).json(); }
+  const want=norm(title);
+  const hit=list.find(x=>sid&&String(x.steamAppID)===String(sid))||list.find(x=>norm(x.external)===want)||list.find(x=>norm(x.external).startsWith(want)&&!/dlc|soundtrack|season pass|expansion/i.test(x.external));
+  if(!hit) return {none:true,at:Date.now()};
+  const d=await (await fetch(`https://www.cheapshark.com/api/1.0/games?id=${hit.gameID}`)).json();
+  const deals=d.deals||[];
+  const steamDeal=deals.find(x=>x.storeID==='1');
+  const rrps=deals.map(x=>parseFloat(x.retailPrice)).filter(x=>x>=0);
+  const rrp=steamDeal?parseFloat(steamDeal.retailPrice):rrps.length?Math.max(...rrps):null;
+  const best=deals.slice().sort((a,b)=>parseFloat(a.price)-parseFloat(b.price))[0];
+  return {rrp, best:best?{price:parseFloat(best.price),store:best.storeID,dealID:best.dealID}:null, name:d.info?.title||hit.external, at:Date.now()};
+}
+async function showPrice(key,title){
+  const el=$('#mPrice'); if(!el) return;
+  const m=meta(key); const fresh=m.price&&Date.now()-m.price.at<3*864e5;
+  if(!fresh){ el.innerHTML='<span class="muted" style="display:inline-flex;gap:8px;align-items:center"><span class="spin"></span> Looking up price…</span>';
+    try{ m.price=await lookupPrice(key,title); save(); }catch(e){ if(el.isConnected) el.innerHTML='<span class="muted">Couldn\'t load the price right now.</span>'; return; } }
+  if(!el.isConnected||$('#mTitle')?.textContent!==title) return;
+  const p=m.price, [stores,rate]=await Promise.all([csStores(),usdToGbp()]);
+  if(p.none||p.rrp==null){ el.innerHTML='<span class="muted">No price found. Price lookup only covers PC stores.</span>'; return; }
+  const usd=v=>v===0?'Free':'$'+v.toFixed(2), gbp=v=>rate&&v>0?`<span class="muted">≈ £${(v*rate).toFixed(2)}</span>`:'';
+  let h=`<span class="rrp"><span class="lbl">RRP</span><b>${usd(p.rrp)}</b>${gbp(p.rrp)}</span>`;
+  if(p.best&&p.best.price<p.rrp-0.009) h+=`<a class="deal" href="https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(p.best.dealID)}" target="_blank" rel="noopener">${usd(p.best.price)} now at ${esc(stores[p.best.store]||'a PC store')} ↗</a>`;
+  h+=`<span class="src">US list price via <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>${rate?', £ converted at today\'s rate':''}. UK store prices can differ.</span>`;
+  el.innerHTML=h;
+}
 function openGame(key){
   const g=groups().find(x=>x.key===key); if(!g) return closeModal();
   const st=statusOf(key);
@@ -617,6 +662,7 @@ function openGame(key){
       </div></div>
     <div class="body">
       <h2 id="mTitle">${esc(g.title)}</h2>
+      <div class="price" id="mPrice"></div>
       <label class="l">Status</label>
       <div class="seg" id="mSeg">${Object.entries(STATUSES).map(([k,v])=>`<button data-s="${k}" class="${st===k?'on':''}">${v}</button>`).join('')}</div>
       <label class="l">Owned on ${new Set(g.copies.map(c=>c.accountId)).size} account${new Set(g.copies.map(c=>c.accountId)).size===1?'':'s'}</label>
@@ -626,6 +672,7 @@ function openGame(key){
         <button class="btn danger sm" id="mDelete">Delete game</button>
       </div>
     </div></div></div>`;
+  showPrice(key,g.title);
   $('#modal').onclick=e=>{if(e.target.id==='modal')closeModal();};
   $('#mx').onclick=closeModal;
   $('#mSeg').onclick=e=>{const s=e.target.dataset.s;if(!s)return;meta(key).status=s;save();openGame(key);renderLibrary();};
