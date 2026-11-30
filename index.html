@@ -628,7 +628,28 @@ $('#selDel').onclick=()=>{
 /* game detail */
 /* ---------- prices (CheapShark: free, no key, PC stores, USD) ---------- */
 let storeNames=null, gbpRate=null;
-async function csStores(){ if(storeNames) return storeNames; try{ const j=await (await fetch('https://www.cheapshark.com/api/1.0/stores')).json(); storeNames=Object.fromEntries(j.map(x=>[x.storeID,x.storeName])); }catch(e){ storeNames={}; } return storeNames; }
+/* All CheapShark requests go through here: one at a time, spaced out, and if CheapShark
+   says "slow down" (429) or hiccups, wait and try again instead of giving up. */
+let csChain=Promise.resolve(), csPauseUntil=0;
+const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+function csGet(url){
+  const run=async()=>{
+    for(let attempt=0;attempt<5;attempt++){
+      const wait=csPauseUntil-Date.now(); if(wait>0) await sleep(wait);
+      let r;
+      try{ r=await fetch(url); }catch(e){ await sleep(2000*(attempt+1)); continue; }
+      if(r.status===429||r.status>=500){
+        const ra=parseFloat(r.headers.get('retry-after'))||0;
+        csPauseUntil=Date.now()+Math.max(ra*1000,5000*(attempt+1)); continue;
+      }
+      if(!r.ok) throw new Error('CheapShark '+r.status);
+      const j=await r.json(); await sleep(450); return j;
+    }
+    throw new Error('CheapShark busy');
+  };
+  const p=csChain.then(run,run); csChain=p.catch(()=>{}); return p;
+}
+async function csStores(){ if(storeNames) return storeNames; try{ const j=await csGet('https://www.cheapshark.com/api/1.0/stores'); storeNames=Object.fromEntries(j.map(x=>[x.storeID,x.storeName])); }catch(e){ storeNames={}; } return storeNames; }
 async function usdToGbp(){ if(gbpRate!==null) return gbpRate;
   for(const u of ['https://api.frankfurter.dev/v1/latest?from=USD&to=GBP','https://api.frankfurter.app/latest?from=USD&to=GBP']){
     try{ const j=await (await fetch(u)).json(); if(j.rates?.GBP){ gbpRate=j.rates.GBP; return gbpRate; } }catch(e){} }
@@ -664,13 +685,13 @@ async function lookupPrice(key,title){
   try{ if(await checkFree(key,title)) return {rrp:0,free:true,at:Date.now()}; }catch(e){}
   const m=meta(key), sid=m.steamId||m.appid;
   let list=[];
-  if(sid){ try{ list=await (await fetch(`https://www.cheapshark.com/api/1.0/games?steamAppID=${encodeURIComponent(sid)}`)).json(); }catch(e){} }
-  if(!list.length){ list=await (await fetch(`https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(title)}&limit=10`)).json(); }
+  if(sid){ try{ list=await csGet(`https://www.cheapshark.com/api/1.0/games?steamAppID=${encodeURIComponent(sid)}`); }catch(e){} }
+  if(!list.length){ list=await csGet(`https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(title)}&limit=10`); }
   const want=norm(title);
   const ADDON=/\b(dlc|soundtrack|ost|season pass|expansion|pack|bundle|costume|outfit|skin|coins?|currency|points|upgrade|starter|kit|cosmetic|booster|supporter)\b/i;
   const hit=list.find(x=>sid&&String(x.steamAppID)===String(sid)&&!ADDON.test(x.external))||list.find(x=>norm(x.external)===want&&!ADDON.test(x.external));
   if(!hit) return {none:true,at:Date.now()};
-  const d=await (await fetch(`https://www.cheapshark.com/api/1.0/games?id=${hit.gameID}`)).json();
+  const d=await csGet(`https://www.cheapshark.com/api/1.0/games?id=${hit.gameID}`);
   const deals=d.deals||[];
   const steamDeal=deals.find(x=>x.storeID==='1');
   const rrps=deals.map(x=>parseFloat(x.retailPrice)).filter(x=>x>=0);
@@ -696,17 +717,18 @@ function gbpValue(key,rate){
   if(p.rrp===0) return 0;
   return rate?ukPrice(p.rrp,rate):null;
 }
-let bgQueue=[], bgRunning=0;
+let bgQueue=[], bgRunning=0, bgFailed=0, bgRetryT=null;
 function queueAllPrices(){
   const seen=new Set(bgQueue.map(x=>x.key));
   for(const g of groups()){ const m=meta(g.key); if(m.priceManual==null&&!priceFresh(m)&&!seen.has(g.key)) bgQueue.push({key:g.key,title:g.title}); }
   pumpPrices();
 }
 function pumpPrices(){
-  while(bgRunning<2&&bgQueue.length){
+  while(bgRunning<1&&bgQueue.length){
     const j=bgQueue.shift(); bgRunning++;
-    fetchPrice(j.key,j.title).catch(()=>{}).finally(()=>setTimeout(()=>{bgRunning--;pumpPrices();},350));
+    fetchPrice(j.key,j.title).catch(()=>{bgFailed++;}).finally(()=>setTimeout(()=>{bgRunning--;pumpPrices();},300));
   }
+  if(!bgQueue.length&&!bgRunning&&bgFailed&&!bgRetryT){ bgFailed=0; bgRetryT=setTimeout(()=>{bgRetryT=null;queueAllPrices();},60000); }
   scheduleWorth();
 }
 let worthT;
@@ -736,7 +758,7 @@ async function showPrice(key,title){
   const m=meta(key);
   if(m.priceManual!=null){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Click to change" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>${m.priceManual===0?'Free':'£'+m.priceManual.toFixed(2)}</b></button><span class="src">Set by you. Click to change.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
   if(!priceFresh(m)){ el.innerHTML='<span class="muted" style="display:inline-flex;gap:8px;align-items:center"><span class="spin"></span> Looking up price…</span>';
-    try{ await fetchPrice(key,title); }catch(e){ if(el.isConnected) el.innerHTML='<span class="muted">Couldn\'t load the price right now.</span>'; return; } }
+    try{ await fetchPrice(key,title); }catch(e){ if(el.isConnected){ el.innerHTML='<span class="muted">Couldn\'t reach the price site.</span> <button class="btn ghost sm" id="mPriceRetry">Try again</button>'; $('#mPriceRetry').onclick=()=>showPrice(key,title); } return; } }
   if(!el.isConnected||$('#mTitle')?.textContent!==title) return;
   const p=m.price, rate=await usdToGbp();
   if(p.none||p.rrp==null){ el.innerHTML='<span class="muted">No price found.</span> <button class="btn ghost sm" id="mPriceEdit">Set price</button>'; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
