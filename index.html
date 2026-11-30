@@ -642,12 +642,12 @@ async function showPrice(key,title){
   if(!fresh){ el.innerHTML='<span class="muted" style="display:inline-flex;gap:8px;align-items:center"><span class="spin"></span> Looking up price…</span>';
     try{ m.price=await lookupPrice(key,title); save(); }catch(e){ if(el.isConnected) el.innerHTML='<span class="muted">Couldn\'t load the price right now.</span>'; return; } }
   if(!el.isConnected||$('#mTitle')?.textContent!==title) return;
-  const p=m.price, [stores,rate]=await Promise.all([csStores(),usdToGbp()]);
+  const p=m.price, rate=await usdToGbp();
   if(p.none||p.rrp==null){ el.innerHTML='<span class="muted">No price found. Price lookup only covers PC stores.</span>'; return; }
-  const usd=v=>v===0?'Free':'$'+v.toFixed(2), gbp=v=>rate&&v>0?`<span class="muted">≈ £${(v*rate).toFixed(2)}</span>`:'';
-  let h=`<span class="rrp"><span class="lbl">RRP</span><b>${usd(p.rrp)}</b>${gbp(p.rrp)}</span>`;
-  if(p.best&&p.best.price<p.rrp-0.009) h+=`<a class="deal" href="https://www.cheapshark.com/redirect?dealID=${encodeURIComponent(p.best.dealID)}" target="_blank" rel="noopener">${usd(p.best.price)} now at ${esc(stores[p.best.store]||'a PC store')} ↗</a>`;
-  h+=`<span class="src">US list price via <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>${rate?', £ converted at today\'s rate':''}. UK store prices can differ.</span>`;
+  const usd=v=>v===0?'Free':'$'+v.toFixed(2);
+  const main=p.rrp===0?'Free':rate?'£'+(p.rrp*rate).toFixed(2):usd(p.rrp);
+  let h=`<span class="rrp"><span class="lbl">RRP</span><b>${main}</b></span>`;
+  h+=`<span class="src">${rate&&p.rrp>0?`Converted from the US price (${usd(p.rrp)}) via <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>. UK store prices can differ.`:`Price via <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>.`}</span>`;
   el.innerHTML=h;
 }
 function openGame(key){
