@@ -466,6 +466,12 @@ $('#aSource').onchange=()=>$('#aCustomWrap').classList.toggle('hidden',$('#aSour
 $('#naSource').onchange=()=>$('#naCustomWrap').classList.toggle('hidden',$('#naSource').value!=='other');
 
 /* =================== covers =================== */
+/* Every lookup gets a time limit, so one site that never answers can't freeze anything. */
+function fetchT(url,opts={},ms=12000){
+  const c=new AbortController(); const t=setTimeout(()=>c.abort(),ms);
+  return fetch(url,{...opts,signal:c.signal}).finally(()=>clearTimeout(t));
+}
+async function getJSON(url,ms){ const r=await fetchT(url,{},ms); if(!r.ok) throw new Error('HTTP '+r.status); return r.json(); }
 const coverQueue=[]; let coverActive=0;
 function wantCover(key,title,appid,year){
   const m=meta(key);
@@ -488,7 +494,7 @@ function pumpCovers(){
    Returns a list of image URLs to try in order, or null. */
 async function wikiQuery(params){
   const u='https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&redirects=1&prop=pageimages|description|pageprops&ppprop=wikibase_item|disambiguation&piprop=thumbnail&pithumbsize=600&pilicense=any&'+params;
-  const j=await (await fetch(u)).json();
+  const j=await getJSON(u);
   return Object.values(j.query?.pages||{}).filter(p=>!('missing' in p)&&!('disambiguation' in (p.pageprops||{})));
 }
 function scorePage(p,want,year){
@@ -526,7 +532,7 @@ async function findCover(title,appid,year){
   if(wiki) meta(want).wikiPage=wiki.pageid;
   if(wiki?.pageprops?.wikibase_item){
     try{ const qid=wiki.pageprops.wikibase_item;
-      const w=await (await fetch(`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=claims&format=json&origin=*`)).json();
+      const w=await getJSON((`https://www.wikidata.org/w/api.php?action=wbgetentities&ids=${qid}&props=claims&format=json&origin=*`));
       const cl=w.entities?.[qid]?.claims?.P1733||[];
       const pref=cl.find(c=>c.rank==='preferred')||cl.find(c=>c.rank!=='deprecated');
       steam=pref?.mainsnak?.datavalue?.value||null; }catch(e){}
@@ -637,7 +643,7 @@ function csGet(url){
     for(let attempt=0;attempt<3;attempt++){
       const wait=csPauseUntil-Date.now(); if(wait>0) await sleep(wait);
       let r;
-      try{ r=await fetch(url); }catch(e){ await sleep(2000*(attempt+1)); continue; }
+      try{ r=await fetchT(url); }catch(e){ await sleep(2000*(attempt+1)); continue; }
       if(r.status===429||r.status>=500){
         const ra=parseFloat(r.headers.get('retry-after'))||0;
         csPauseUntil=Date.now()+Math.max(ra*1000,5000*(attempt+1)); continue;
@@ -652,7 +658,7 @@ function csGet(url){
 async function csStores(){ if(storeNames) return storeNames; try{ const j=await csGet('https://www.cheapshark.com/api/1.0/stores'); storeNames=Object.fromEntries(j.map(x=>[x.storeID,x.storeName])); }catch(e){ storeNames={}; } return storeNames; }
 async function usdToGbp(){ if(gbpRate!==null) return gbpRate;
   for(const u of ['https://api.frankfurter.dev/v1/latest?from=USD&to=GBP','https://api.frankfurter.app/latest?from=USD&to=GBP']){
-    try{ const j=await (await fetch(u)).json(); if(j.rates?.GBP){ gbpRate=j.rates.GBP; return gbpRate; } }catch(e){} }
+    try{ const j=await getJSON(u,8000); if(j.rates?.GBP){ gbpRate=j.rates.GBP; return gbpRate; } }catch(e){} }
   gbpRate=0; return 0; }
 /* Turn a US price into a realistic UK store price.
    Standard US price tiers map to the usual UK tiers; anything else is converted and
@@ -670,7 +676,7 @@ async function checkFree(key,title){
   const m=meta(key);
   let pid=m.wikiPage;
   if(!pid){ const w=await findWikiPage(title,m.year); if(!w) return false; pid=m.wikiPage=w.pageid; }
-  const j=await (await fetch(`https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&prop=extracts&exintro=1&explaintext=1&pageids=${pid}`)).json();
+  const j=await getJSON(`https://en.wikipedia.org/w/api.php?action=query&format=json&origin=*&prop=extracts&exintro=1&explaintext=1&pageids=${pid}`);
   const txt=(Object.values(j.query?.pages||{})[0]?.extract||'').replace(/\s+/g,' ');
   // "X is a (2020) free-to-play ..." / "the game went/became free-to-play"
   const sents=txt.split(/(?<=\.) /), first=norm(title.split(/\s+/)[0]);
@@ -707,7 +713,7 @@ const pricePending=new Map();
 function fetchPrice(key,title){ // one lookup per game at a time, shared by the panel and the background queue
   const m=meta(key);
   if(m.priceManual!=null||priceFresh(m)) return Promise.resolve();
-  if(!pricePending.has(key)) pricePending.set(key,lookupPrice(key,title).then(r=>{meta(key).price={...r,v:4};save();}).finally(()=>{pricePending.delete(key);scheduleWorth();}));
+  if(!pricePending.has(key)) pricePending.set(key,Promise.race([lookupPrice(key,title),sleep(60000).then(()=>{throw new Error('timed out');})]).then(r=>{meta(key).price={...r,v:4};save();}).finally(()=>{pricePending.delete(key);scheduleWorth();}));
   return pricePending.get(key);
 }
 /* £ value of one game, or null if unknown */
@@ -720,7 +726,7 @@ function gbpValue(key,rate){
   if(p.rrp===0) return 0;
   return rate?ukPrice(p.rrp,rate):null;
 }
-let bgQueue=[], bgRunning=0, bgFailed=0, bgRetryT=null, bgStreak=0, bgPausedUntil=0;
+let bgCurrent='', bgQueue=[], bgRunning=0, bgFailed=0, bgRetryT=null, bgStreak=0, bgPausedUntil=0;
 function queueAllPrices(){
   if(Date.now()<bgPausedUntil) return;
   const seen=new Set(bgQueue.map(x=>x.key));
@@ -729,16 +735,18 @@ function queueAllPrices(){
 }
 function pumpPrices(){
   while(bgRunning<1&&bgQueue.length){
-    const j=bgQueue.shift(); bgRunning++;
+    const j=bgQueue.shift(); bgRunning++; bgCurrent=j.title; scheduleWorth();
     fetchPrice(j.key,j.title).then(()=>{bgStreak=0;}).catch(()=>{bgFailed++;bgStreak++;
       if(bgStreak>=2){ // the price site is refusing us: stop for a few minutes instead of hammering it
         bgQueue=[]; bgStreak=0; bgFailed=0; bgPausedUntil=Date.now()+5*60e3;
         clearTimeout(bgRetryT); bgRetryT=setTimeout(()=>{bgRetryT=null;bgPausedUntil=0;queueAllPrices();},5*60e3+500);
-      }}).finally(()=>setTimeout(()=>{bgRunning--;pumpPrices();},300));
+      }}).finally(()=>setTimeout(()=>{bgRunning--;bgCurrent='';pumpPrices();},300));
   }
   if(!bgQueue.length&&!bgRunning&&bgFailed&&!bgRetryT){ bgFailed=0; bgRetryT=setTimeout(()=>{bgRetryT=null;queueAllPrices();},60000); }
   scheduleWorth();
 }
+function retryPricesNow(){ clearTimeout(bgRetryT); bgRetryT=null; bgPausedUntil=0; csPauseUntil=0; queueAllPrices(); }
+setInterval(()=>{ if(bgQueue.length||bgRunning||pricePending.size||Date.now()<bgPausedUntil) scheduleWorth(); },5000); // keep the bar honest
 let worthT;
 function scheduleWorth(){ clearTimeout(worthT); worthT=setTimeout(renderWorth,150); }
 async function renderWorth(){
@@ -757,7 +765,7 @@ async function renderWorth(){
   const fmt=v=>'£'+v.toLocaleString('en-GB',{minimumFractionDigits:2,maximumFractionDigits:2});
   el.classList.remove('hidden');
   el.innerHTML=`<div><div class="lbl">Total library value</div><div class="big">${fmt(total)}</div></div>
-    <div class="side">${paused&&!busy?`The price site is busy, so pricing will carry on at ${new Date(bgPausedUntil).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}.<br>`:''}${busy?`<span style="display:inline-flex;gap:7px;align-items:center"><span class="spin"></span> Pricing ${busy} more game${busy===1?'':'s'}…</span><br>`:''}
+    <div class="side">${paused&&!busy?`The price site is busy, so pricing will carry on at ${new Date(bgPausedUntil).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}. <button class="btn ghost sm" onclick="retryPricesNow()" style="margin-left:6px">Try now</button><br>`:''}${busy?`<span style="display:inline-flex;gap:7px;align-items:center"><span class="spin"></span> Pricing ${busy} more game${busy===1?'':'s'}…</span>${bgCurrent?`<br><span style="font-size:12px">Now: ${esc(bgCurrent)}</span>`:''}<br>`:''}
       <b>${priced}</b> of ${all.length} games priced${free?` · ${free} free`:''}${unknown&&!busy?` · ${unknown} ${paused?'not priced yet':'unknown'}`:''}
       ${total!==unique?`<br>${fmt(unique)} counting each game once`:''}
       <br><span style="font-size:11.5px">Estimated UK RRPs. Open a game to fix its price.</span></div>`;
@@ -968,8 +976,8 @@ async function readScreenshot(file){
   const {prov,key}=ai(); if(!key) throw new Error('Connect an AI key first');
   const {data,mime}=await encodeImage(file);
   if(prov==='claude'){
-    const r=await fetch('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
-      body:JSON.stringify({model:db.settings.claudeModel||'claude-sonnet-5-5',max_tokens:4000,messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:mime,data}},{type:'text',text:PROMPT}]}]})});
+    const r=await fetchT('https://api.anthropic.com/v1/messages',{method:'POST',headers:{'content-type':'application/json','x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'},
+      body:JSON.stringify({model:db.settings.claudeModel||'claude-sonnet-5-5',max_tokens:4000,messages:[{role:'user',content:[{type:'image',source:{type:'base64',media_type:mime,data}},{type:'text',text:PROMPT}]}]})},120000);
     const j=await r.json().catch(()=>({}));
     if(!r.ok){ const m=j.error?.message||'';
       if(r.status===401) throw new Error('That Claude key was rejected. Reconnect it in Settings.');
@@ -1008,7 +1016,7 @@ async function saveKey(prov,key,btn){
     if(prov==='gemini'){db.settings.geminiModel=await geminiPickModel(key);}
     else{
       if(!key.startsWith('sk-ant-')) throw new Error('Claude keys start with sk-ant-. Check you copied all of it.');
-      const r=await fetch('https://api.anthropic.com/v1/models',{headers:{'x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'}});
+      const r=await fetchT('https://api.anthropic.com/v1/models',{headers:{'x-api-key':key,'anthropic-version':'2023-06-01','anthropic-dangerous-direct-browser-access':'true'}});
       if(r.status===401||r.status===403) throw new Error('That Claude key was rejected. Check you copied all of it.');
     }
     db.settings.aiProvider=prov; db.settings.aiKey=key; save(); renderAI(); updScan(); toast('AI reader connected');
