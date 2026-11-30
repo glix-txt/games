@@ -637,7 +637,8 @@ async function lookupPrice(key,title){
   if(sid){ try{ list=await (await fetch(`https://www.cheapshark.com/api/1.0/games?steamAppID=${encodeURIComponent(sid)}`)).json(); }catch(e){} }
   if(!list.length){ list=await (await fetch(`https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(title)}&limit=10`)).json(); }
   const want=norm(title);
-  const hit=list.find(x=>sid&&String(x.steamAppID)===String(sid))||list.find(x=>norm(x.external)===want)||list.find(x=>norm(x.external).startsWith(want)&&!/dlc|soundtrack|season pass|expansion/i.test(x.external));
+  const ADDON=/\b(dlc|soundtrack|ost|season pass|expansion|pack|bundle|costume|outfit|skin|coins?|currency|points|upgrade|starter|kit|cosmetic|booster|supporter)\b/i;
+  const hit=list.find(x=>sid&&String(x.steamAppID)===String(sid)&&!ADDON.test(x.external))||list.find(x=>norm(x.external)===want&&!ADDON.test(x.external));
   if(!hit) return {none:true,at:Date.now()};
   const d=await (await fetch(`https://www.cheapshark.com/api/1.0/games?id=${hit.gameID}`)).json();
   const deals=d.deals||[];
@@ -649,17 +650,29 @@ async function lookupPrice(key,title){
 }
 async function showPrice(key,title){
   const el=$('#mPrice'); if(!el) return;
-  const m=meta(key); const fresh=m.price&&Date.now()-m.price.at<3*864e5;
+  const m=meta(key);
+  if(m.priceManual!=null){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Click to change" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>${m.priceManual===0?'Free':'£'+m.priceManual.toFixed(2)}</b></button><span class="src">Set by you. Click to change.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
+  const fresh=m.price&&m.price.v===2&&Date.now()-m.price.at<3*864e5;
   if(!fresh){ el.innerHTML='<span class="muted" style="display:inline-flex;gap:8px;align-items:center"><span class="spin"></span> Looking up price…</span>';
-    try{ m.price=await lookupPrice(key,title); save(); }catch(e){ if(el.isConnected) el.innerHTML='<span class="muted">Couldn\'t load the price right now.</span>'; return; } }
+    try{ m.price={...(await lookupPrice(key,title)),v:2}; save(); }catch(e){ if(el.isConnected) el.innerHTML='<span class="muted">Couldn\'t load the price right now.</span>'; return; } }
   if(!el.isConnected||$('#mTitle')?.textContent!==title) return;
   const p=m.price, rate=await usdToGbp();
-  if(p.none||p.rrp==null){ el.innerHTML='<span class="muted">No price found. Price lookup only covers PC stores.</span>'; return; }
+  if(p.none||p.rrp==null){ el.innerHTML='<span class="muted">No price found.</span> <button class="btn ghost sm" id="mPriceEdit">Set price</button>'; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
   const usd=v=>v===0?'Free':'$'+v.toFixed(2);
   const main=p.rrp===0?'Free':rate?'£'+ukPrice(p.rrp,rate).toFixed(2):usd(p.rrp);
-  let h=`<span class="rrp"><span class="lbl">RRP</span><b>${main}</b></span>`;
+  let h=`<button class="rrp" id="mPriceEdit" title="Wrong? Click to set it yourself" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>${main}</b></button>`;
   h+=`<span class="src">${rate&&p.rrp>0?`Estimated UK price, based on the US price (${usd(p.rrp)}) from <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>. UK store prices can differ.`:`Price via <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>.`}</span>`;
-  el.innerHTML=h;
+  el.innerHTML=h; $('#mPriceEdit').onclick=()=>editPrice(key,title);
+}
+function editPrice(key,title){
+  const m=meta(key);
+  const v=prompt(`UK price for ${title} in £ (type 0 or "free" for free-to-play, leave empty to go back to automatic):`, m.priceManual!=null?(m.priceManual===0?'free':m.priceManual.toFixed(2)):'');
+  if(v===null) return;
+  const t=v.trim().toLowerCase().replace(/^£/,'');
+  if(t===''){ delete m.priceManual; delete m.price; }
+  else if(t==='free'||t==='0'){ m.priceManual=0; }
+  else { const n=parseFloat(t); if(!(n>0)) return toast('That doesn\'t look like a price'); m.priceManual=Math.round(n*100)/100; }
+  save(); showPrice(key,title);
 }
 function openGame(key){
   const g=groups().find(x=>x.key===key); if(!g) return closeModal();
