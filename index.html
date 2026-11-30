@@ -634,7 +634,7 @@ let csChain=Promise.resolve(), csPauseUntil=0;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 function csGet(url){
   const run=async()=>{
-    for(let attempt=0;attempt<5;attempt++){
+    for(let attempt=0;attempt<3;attempt++){
       const wait=csPauseUntil-Date.now(); if(wait>0) await sleep(wait);
       let r;
       try{ r=await fetch(url); }catch(e){ await sleep(2000*(attempt+1)); continue; }
@@ -684,41 +684,45 @@ async function checkFree(key,title){
 async function lookupPrice(key,title){
   try{ if(await checkFree(key,title)) return {rrp:0,free:true,at:Date.now()}; }catch(e){}
   const m=meta(key), sid=m.steamId||m.appid;
-  let list=[];
-  if(sid){ try{ list=await csGet(`https://www.cheapshark.com/api/1.0/games?steamAppID=${encodeURIComponent(sid)}`); }catch(e){} }
-  if(!list.length){ list=await csGet(`https://www.cheapshark.com/api/1.0/games?title=${encodeURIComponent(title)}&limit=10`); }
-  const want=norm(title);
   const ADDON=/\b(dlc|soundtrack|ost|season pass|expansion|pack|bundle|costume|outfit|skin|coins?|currency|points|upgrade|starter|kit|cosmetic|booster|supporter)\b/i;
-  const hit=list.find(x=>sid&&String(x.steamAppID)===String(sid)&&!ADDON.test(x.external))||list.find(x=>norm(x.external)===want&&!ADDON.test(x.external));
-  if(!hit) return {none:true,at:Date.now()};
-  const d=await csGet(`https://www.cheapshark.com/api/1.0/games?id=${hit.gameID}`);
-  const deals=d.deals||[];
+  // ONE request: every store's listing for this exact title (CheapShark ignores punctuation/™ for exact matches)
+  let deals=((await csGet(`https://www.cheapshark.com/api/1.0/deals?title=${encodeURIComponent(title)}&exact=1&pageSize=60`))||[])
+    .filter(x=>!ADDON.test(x.title||''));
+  if(sid && deals.some(x=>String(x.steamAppID)===String(sid))) deals=deals.filter(x=>String(x.steamAppID)===String(sid));
+  else if(new Set(deals.map(x=>x.gameID)).size>1){ const g=deals.find(x=>norm(x.title)===norm(title))?.gameID; if(g) deals=deals.filter(x=>x.gameID===g); }
+  if(!deals.length && sid){ // not found by name: try its verified Steam ID (only when needed)
+    const list=await csGet(`https://www.cheapshark.com/api/1.0/games?steamAppID=${encodeURIComponent(sid)}`);
+    const hit=(list||[]).find(x=>!ADDON.test(x.external||''));
+    if(hit){ const d=await csGet(`https://www.cheapshark.com/api/1.0/games?id=${hit.gameID}`); deals=(d.deals||[]).map(x=>({storeID:x.storeID,dealID:x.dealID,salePrice:x.price,normalPrice:x.retailPrice})); }
+  }
+  if(!deals.length) return {none:true,at:Date.now()};
   const steamDeal=deals.find(x=>x.storeID==='1');
-  const rrps=deals.map(x=>parseFloat(x.retailPrice)).filter(x=>x>=0);
-  const rrp=steamDeal?parseFloat(steamDeal.retailPrice):rrps.length?Math.max(...rrps):null;
-  const best=deals.slice().sort((a,b)=>parseFloat(a.price)-parseFloat(b.price))[0];
-  return {rrp, best:best?{price:parseFloat(best.price),store:best.storeID,dealID:best.dealID}:null, name:d.info?.title||hit.external, at:Date.now()};
+  const rrps=deals.map(x=>parseFloat(x.normalPrice)).filter(x=>x>=0);
+  const rrp=steamDeal?parseFloat(steamDeal.normalPrice):rrps.length?Math.max(...rrps):null;
+  return {rrp, at:Date.now()};
 }
-const priceFresh=m=>m.price&&m.price.v===3&&Date.now()-m.price.at<3*864e5;
+const priceOk=p=>p&&(p.v===4||(p.v===3&&!p.none));
+const priceFresh=m=>priceOk(m.price)&&Date.now()-m.price.at<3*864e5;
 const pricePending=new Map();
 function fetchPrice(key,title){ // one lookup per game at a time, shared by the panel and the background queue
   const m=meta(key);
   if(m.priceManual!=null||priceFresh(m)) return Promise.resolve();
-  if(!pricePending.has(key)) pricePending.set(key,lookupPrice(key,title).then(r=>{meta(key).price={...r,v:3};save();}).finally(()=>{pricePending.delete(key);scheduleWorth();}));
+  if(!pricePending.has(key)) pricePending.set(key,lookupPrice(key,title).then(r=>{meta(key).price={...r,v:4};save();}).finally(()=>{pricePending.delete(key);scheduleWorth();}));
   return pricePending.get(key);
 }
 /* £ value of one game, or null if unknown */
 function gbpValue(key,rate){
   const m=db.meta[key]||{};
   if(m.priceManual!=null) return m.priceManual;
-  const p=m.price; if(!p||p.v!==3) return null;
+  const p=m.price; if(!priceOk(p)) return null;
   if(p.free) return 0;
   if(p.none||p.rrp==null) return null;
   if(p.rrp===0) return 0;
   return rate?ukPrice(p.rrp,rate):null;
 }
-let bgQueue=[], bgRunning=0, bgFailed=0, bgRetryT=null;
+let bgQueue=[], bgRunning=0, bgFailed=0, bgRetryT=null, bgStreak=0, bgPausedUntil=0;
 function queueAllPrices(){
+  if(Date.now()<bgPausedUntil) return;
   const seen=new Set(bgQueue.map(x=>x.key));
   for(const g of groups()){ const m=meta(g.key); if(m.priceManual==null&&!priceFresh(m)&&!seen.has(g.key)) bgQueue.push({key:g.key,title:g.title}); }
   pumpPrices();
@@ -726,7 +730,11 @@ function queueAllPrices(){
 function pumpPrices(){
   while(bgRunning<1&&bgQueue.length){
     const j=bgQueue.shift(); bgRunning++;
-    fetchPrice(j.key,j.title).catch(()=>{bgFailed++;}).finally(()=>setTimeout(()=>{bgRunning--;pumpPrices();},300));
+    fetchPrice(j.key,j.title).then(()=>{bgStreak=0;}).catch(()=>{bgFailed++;bgStreak++;
+      if(bgStreak>=2){ // the price site is refusing us: stop for a few minutes instead of hammering it
+        bgQueue=[]; bgStreak=0; bgFailed=0; bgPausedUntil=Date.now()+5*60e3;
+        clearTimeout(bgRetryT); bgRetryT=setTimeout(()=>{bgRetryT=null;bgPausedUntil=0;queueAllPrices();},5*60e3+500);
+      }}).finally(()=>setTimeout(()=>{bgRunning--;pumpPrices();},300));
   }
   if(!bgQueue.length&&!bgRunning&&bgFailed&&!bgRetryT){ bgFailed=0; bgRetryT=setTimeout(()=>{bgRetryT=null;queueAllPrices();},60000); }
   scheduleWorth();
@@ -745,11 +753,12 @@ async function renderWorth(){
     unique+=v; total+=v*g.copies.length;
   }
   const busy=bgQueue.length+pricePending.size;
+  const paused=Date.now()<bgPausedUntil;
   const fmt=v=>'£'+v.toLocaleString('en-GB',{minimumFractionDigits:2,maximumFractionDigits:2});
   el.classList.remove('hidden');
   el.innerHTML=`<div><div class="lbl">Total library value</div><div class="big">${fmt(total)}</div></div>
-    <div class="side">${busy?`<span style="display:inline-flex;gap:7px;align-items:center"><span class="spin"></span> Pricing ${busy} more game${busy===1?'':'s'}…</span><br>`:''}
-      <b>${priced}</b> of ${all.length} games priced${free?` · ${free} free`:''}${unknown&&!busy?` · ${unknown} unknown`:''}
+    <div class="side">${paused&&!busy?`The price site is busy, so pricing will carry on at ${new Date(bgPausedUntil).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}.<br>`:''}${busy?`<span style="display:inline-flex;gap:7px;align-items:center"><span class="spin"></span> Pricing ${busy} more game${busy===1?'':'s'}…</span><br>`:''}
+      <b>${priced}</b> of ${all.length} games priced${free?` · ${free} free`:''}${unknown&&!busy?` · ${unknown} ${paused?'not priced yet':'unknown'}`:''}
       ${total!==unique?`<br>${fmt(unique)} counting each game once`:''}
       <br><span style="font-size:11.5px">Estimated UK RRPs. Open a game to fix its price.</span></div>`;
 }
