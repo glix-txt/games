@@ -379,6 +379,22 @@ kbd{font:600 12px Inter;background:rgba(255,255,255,.08);border:1px solid var(--
     <p class="muted" id="aiInfo" style="font-size:13px;margin:12px 0 0"></p>
     <p class="muted" style="font-size:12.5px;margin:6px 0 0">Keys are stored in this browser only, never on GitHub.</p>
   </div>
+  <div class="panel" id="psPanel">
+    <h2>UK price server <span class="muted" style="font-size:13px;font-weight:500;margin-left:8px">optional, free</span></h2>
+    <p class="muted" style="margin-top:-6px">Gets real prices from the Steam UK store instead of estimating them from US prices. Your browser isn't allowed to ask Steam directly, so a tiny free Cloudflare server asks for it. Setup takes about 5 minutes.</p>
+    <ol class="muted" style="margin:0 0 14px;padding-left:20px;line-height:1.8">
+      <li>Make a free account at <a href="https://dash.cloudflare.com/sign-up" target="_blank" rel="noopener">dash.cloudflare.com</a></li>
+      <li>Go to <b>Workers &amp; Pages</b>, click <b>Create</b>, start from the <b>Hello World</b> worker, name it e.g. <code>gamevault-prices</code>, and click <b>Deploy</b></li>
+      <li>Click <b>Edit code</b>, delete everything, paste in <a href="price-worker.js" target="_blank" rel="noopener">this code</a> (open it, Ctrl+A, Ctrl+C), then click <b>Deploy</b></li>
+      <li>Copy the worker's address (it ends in <code>.workers.dev</code>) and paste it below</li>
+    </ol>
+    <div class="row">
+      <div style="flex:3 1 300px"><label class="l" for="psUrl">Price server address</label><input id="psUrl" placeholder="https://gamevault-prices.yourname.workers.dev" autocomplete="off"></div>
+      <button class="btn" id="psSave">Save &amp; test</button>
+      <button class="btn ghost" id="psClear">Remove</button>
+    </div>
+    <p class="muted" id="psInfo" style="font-size:13px;margin:12px 0 0"></p>
+  </div>
   <div class="panel">
     <h2>Covers</h2>
     <p class="muted" style="margin-top:-6px">Cover art comes from Wikipedia, or Steam if Wikipedia doesn't have it. Games without either get a generated tile.</p>
@@ -636,22 +652,28 @@ $('#selDel').onclick=()=>{
 let storeNames=null, gbpRate=null;
 /* All CheapShark requests go through here: one at a time, spaced out, and if CheapShark
    says "slow down" (429) or hiccups, wait and try again instead of giving up. */
-let csChain=Promise.resolve(), csPauseUntil=0;
+let csChain=Promise.resolve();
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
+/* If CheapShark refuses us even once, back right off and remember it across reloads:
+   10 min, then 30 min, 1 hour, 3 hours. Retrying sooner only keeps the block going. */
+const CS_BACKOFF=[10,30,60,180];
+const csPausedUntil=()=>db.settings.csPauseUntil||0;
+const csPaused=()=>Date.now()<csPausedUntil();
+function csBlocked(){
+  const n=Math.min(db.settings.csBackoff||0,CS_BACKOFF.length-1);
+  db.settings.csPauseUntil=Date.now()+CS_BACKOFF[n]*60e3; db.settings.csBackoff=n+1; save();
+  const e=new Error('blocked'); e.blocked=true; return e;
+}
 function csGet(url){
   const run=async()=>{
-    for(let attempt=0;attempt<3;attempt++){
-      const wait=csPauseUntil-Date.now(); if(wait>0) await sleep(wait);
-      let r;
-      try{ r=await fetchT(url); }catch(e){ await sleep(2000*(attempt+1)); continue; }
-      if(r.status===429||r.status>=500){
-        const ra=parseFloat(r.headers.get('retry-after'))||0;
-        csPauseUntil=Date.now()+Math.max(ra*1000,5000*(attempt+1)); continue;
-      }
-      if(!r.ok) throw new Error('CheapShark '+r.status);
-      const j=await r.json(); await sleep(450); return j;
-    }
-    throw new Error('CheapShark busy');
+    if(csPaused()){ const e=new Error('paused'); e.blocked=true; throw e; }
+    let r;
+    try{ r=await fetchT(url,{},15000); }catch(e){ throw csBlocked(); }   // refused (shows as a CORS error) or no answer
+    if(r.status===429||r.status===403||r.status>=500) throw csBlocked();
+    if(!r.ok) throw new Error('CheapShark '+r.status);
+    const j=await r.json();
+    if(db.settings.csBackoff){ db.settings.csBackoff=0; db.settings.csPauseUntil=0; save(); }
+    await sleep(900); return j;
   };
   const p=csChain.then(run,run); csChain=p.catch(()=>{}); return p;
 }
@@ -687,7 +709,29 @@ async function checkFree(key,title){
   const notNow=/\b(no longer|ceased to be|stopped being) free[- ]to[- ]play\b|\bshut down\b|\bservers? (were|was) (shut|closed)/i.test(txt);
   return isF2P&&!notNow;
 }
+const priceServer=()=>(db.settings.priceServer||'').trim().replace(/\/+$/,'');
+let psChain=Promise.resolve();
+function psGet(path){ // your own price server: one request at a time, gently spaced
+  const run=async()=>{ const r=await fetchT(priceServer()+path,{},15000); if(!r.ok) throw new Error('price server '+r.status); const j=await r.json(); await sleep(350); return j; };
+  const p=psChain.then(run,run); psChain=p.catch(()=>{}); return p;
+}
+async function steamUK(key,title){
+  const m=meta(key), sid=m.steamId||m.appid;
+  let r=null;
+  if(sid){ try{ r=await psGet(`/price?appid=${encodeURIComponent(sid)}`); }catch(e){} }
+  if(!r||!r.found) r=await psGet(`/search?term=${encodeURIComponent(title)}`);
+  if(!r||!r.found) return null;
+  if(r.appid&&!m.steamId) m.steamId=String(r.appid);
+  if(r.free) return {free:true,rrp:0,src:'steam',at:Date.now()};
+  if(r.gbp>0) return {gbp:r.gbp,src:'steam',at:Date.now()};
+  return null; // on Steam but not sold on its own: fall back
+}
 async function lookupPrice(key,title){
+  let asked=false;  // did your price server actually answer for this game?
+  if(priceServer()){ try{ const s=await steamUK(key,title); asked=true; if(s) return {...s,checkedSteam:true}; }catch(e){} }
+  const r=await lookupPriceFallback(key,title); return {...r,checkedSteam:asked};
+}
+async function lookupPriceFallback(key,title){
   try{ if(await checkFree(key,title)) return {rrp:0,free:true,at:Date.now()}; }catch(e){}
   const m=meta(key), sid=m.steamId||m.appid;
   const ADDON=/\b(dlc|soundtrack|ost|season pass|expansion|pack|bundle|costume|outfit|skin|coins?|currency|points|upgrade|starter|kit|cosmetic|booster|supporter)\b/i;
@@ -708,7 +752,7 @@ async function lookupPrice(key,title){
   return {rrp, at:Date.now()};
 }
 const priceOk=p=>p&&(p.v===4||(p.v===3&&!p.none));
-const priceFresh=m=>priceOk(m.price)&&Date.now()-m.price.at<3*864e5;
+const priceFresh=m=>priceOk(m.price)&&Date.now()-m.price.at<3*864e5&&!(priceServer()&&m.price.src!=='steam'&&!m.price.checkedSteam);
 const pricePending=new Map();
 function fetchPrice(key,title){ // one lookup per game at a time, shared by the panel and the background queue
   const m=meta(key);
@@ -722,13 +766,14 @@ function gbpValue(key,rate){
   if(m.priceManual!=null) return m.priceManual;
   const p=m.price; if(!priceOk(p)) return null;
   if(p.free) return 0;
+  if(p.gbp>0) return p.gbp;
   if(p.none||p.rrp==null) return null;
   if(p.rrp===0) return 0;
   return rate?ukPrice(p.rrp,rate):null;
 }
-let bgCurrent='', bgQueue=[], bgRunning=0, bgFailed=0, bgRetryT=null, bgStreak=0, bgPausedUntil=0;
+let bgCurrent='', bgQueue=[], bgRunning=0, bgFailed=0, bgRetryT=null;
 function queueAllPrices(){
-  if(Date.now()<bgPausedUntil) return;
+  if(csPaused()&&!priceServer()){ if(!bgRetryT) bgRetryT=setTimeout(()=>{bgRetryT=null;queueAllPrices();},csPausedUntil()-Date.now()+1000); scheduleWorth(); return; }
   const seen=new Set(bgQueue.map(x=>x.key));
   for(const g of groups()){ const m=meta(g.key); if(m.priceManual==null&&!priceFresh(m)&&!seen.has(g.key)) bgQueue.push({key:g.key,title:g.title}); }
   pumpPrices();
@@ -736,17 +781,18 @@ function queueAllPrices(){
 function pumpPrices(){
   while(bgRunning<1&&bgQueue.length){
     const j=bgQueue.shift(); bgRunning++; bgCurrent=j.title; scheduleWorth();
-    fetchPrice(j.key,j.title).then(()=>{bgStreak=0;}).catch(()=>{bgFailed++;bgStreak++;
-      if(bgStreak>=2){ // the price site is refusing us: stop for a few minutes instead of hammering it
-        bgQueue=[]; bgStreak=0; bgFailed=0; bgPausedUntil=Date.now()+5*60e3;
-        clearTimeout(bgRetryT); bgRetryT=setTimeout(()=>{bgRetryT=null;bgPausedUntil=0;queueAllPrices();},5*60e3+500);
-      }}).finally(()=>setTimeout(()=>{bgRunning--;bgCurrent='';pumpPrices();},300));
+    fetchPrice(j.key,j.title).catch(e=>{
+      if(e&&e.blocked&&!priceServer()){ // CheapShark is refusing us: stop everything until the pause ends
+        bgQueue=[]; clearTimeout(bgRetryT);
+        bgRetryT=setTimeout(()=>{bgRetryT=null;queueAllPrices();},Math.max(1000,csPausedUntil()-Date.now()+1000));
+      } else bgFailed++;
+    }).finally(()=>setTimeout(()=>{bgRunning--;bgCurrent='';pumpPrices();},300));
   }
   if(!bgQueue.length&&!bgRunning&&bgFailed&&!bgRetryT){ bgFailed=0; bgRetryT=setTimeout(()=>{bgRetryT=null;queueAllPrices();},60000); }
   scheduleWorth();
 }
-function retryPricesNow(){ clearTimeout(bgRetryT); bgRetryT=null; bgPausedUntil=0; csPauseUntil=0; queueAllPrices(); }
-setInterval(()=>{ if(bgQueue.length||bgRunning||pricePending.size||Date.now()<bgPausedUntil) scheduleWorth(); },5000); // keep the bar honest
+function retryPricesNow(){ clearTimeout(bgRetryT); bgRetryT=null; db.settings.csPauseUntil=0; save(); queueAllPrices(); }
+setInterval(()=>{ if(bgQueue.length||bgRunning||pricePending.size||csPaused()) scheduleWorth(); },5000); // keep the bar honest
 let worthT;
 function scheduleWorth(){ clearTimeout(worthT); worthT=setTimeout(renderWorth,150); }
 async function renderWorth(){
@@ -761,11 +807,11 @@ async function renderWorth(){
     unique+=v; total+=v*g.copies.length;
   }
   const busy=bgQueue.length+pricePending.size;
-  const paused=Date.now()<bgPausedUntil;
+  const paused=csPaused()&&!priceServer();
   const fmt=v=>'£'+v.toLocaleString('en-GB',{minimumFractionDigits:2,maximumFractionDigits:2});
   el.classList.remove('hidden');
   el.innerHTML=`<div><div class="lbl">Total library value</div><div class="big">${fmt(total)}</div></div>
-    <div class="side">${paused&&!busy?`The price site is busy, so pricing will carry on at ${new Date(bgPausedUntil).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}. <button class="btn ghost sm" onclick="retryPricesNow()" style="margin-left:6px">Try now</button><br>`:''}${busy?`<span style="display:inline-flex;gap:7px;align-items:center"><span class="spin"></span> Pricing ${busy} more game${busy===1?'':'s'}…</span>${bgCurrent?`<br><span style="font-size:12px">Now: ${esc(bgCurrent)}</span>`:''}<br>`:''}
+    <div class="side">${paused&&!busy?`The price site is refusing requests right now, so pricing will carry on at ${new Date(csPausedUntil()).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}. <button class="btn ghost sm" onclick="retryPricesNow()" style="margin-left:6px">Try now</button><br><span style="font-size:12px">Or <a href="#" onclick="show('settings');setTimeout(()=>$('#psPanel').scrollIntoView({behavior:'smooth'}),50);return false">set up the UK price server</a> to stop relying on it.</span><br>`:''}${busy?`<span style="display:inline-flex;gap:7px;align-items:center"><span class="spin"></span> Pricing ${busy} more game${busy===1?'':'s'}…</span>${bgCurrent?`<br><span style="font-size:12px">Now: ${esc(bgCurrent)}</span>`:''}<br>`:''}
       <b>${priced}</b> of ${all.length} games priced${free?` · ${free} free`:''}${unknown&&!busy?` · ${unknown} ${paused?'not priced yet':'unknown'}`:''}
       ${total!==unique?`<br>${fmt(unique)} counting each game once`:''}
       <br><span style="font-size:11.5px">Estimated UK RRPs. Open a game to fix its price.</span></div>`;
@@ -775,14 +821,15 @@ async function showPrice(key,title){
   const m=meta(key);
   if(m.priceManual!=null){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Click to change" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>${m.priceManual===0?'Free':'£'+m.priceManual.toFixed(2)}</b></button><span class="src">Set by you. Click to change.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
   if(!priceFresh(m)){ el.innerHTML='<span class="muted" style="display:inline-flex;gap:8px;align-items:center"><span class="spin"></span> Looking up price…</span>';
-    try{ await fetchPrice(key,title); }catch(e){ if(el.isConnected){ el.innerHTML='<span class="muted">Couldn\'t reach the price site.</span> <button class="btn ghost sm" id="mPriceRetry">Try again</button>'; $('#mPriceRetry').onclick=()=>showPrice(key,title); } return; } }
+    try{ await fetchPrice(key,title); }catch(e){ if(el.isConnected){ el.innerHTML=(e&&e.blocked?`<span class="muted">The price site is refusing requests until ${new Date(csPausedUntil()).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}.</span>`:'<span class="muted">Couldn\'t reach the price site.</span>')+' <button class="btn ghost sm" id="mPriceRetry">Try again</button>'; $('#mPriceRetry').onclick=()=>showPrice(key,title); } return; } }
   if(!el.isConnected||$('#mTitle')?.textContent!==title) return;
   const p=m.price, rate=await usdToGbp();
+  if(p.gbp>0){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Wrong? Click to set it yourself" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>£${p.gbp.toFixed(2)}</b></button><span class="src">Full price on the Steam UK store.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
+  if(p.free){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Wrong? Click to set it yourself" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>Free to play</b></button><span class="src">${p.src==='steam'?'Free on the Steam UK store.':'Wikipedia lists it as free-to-play.'}</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
   if(p.none||p.rrp==null){ el.innerHTML='<span class="muted">No price found.</span> <button class="btn ghost sm" id="mPriceEdit">Set price</button>'; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
   const usd=v=>v===0?'Free':'$'+v.toFixed(2);
   const main=p.rrp===0?'Free':rate?'£'+ukPrice(p.rrp,rate).toFixed(2):usd(p.rrp);
   let h=`<button class="rrp" id="mPriceEdit" title="Wrong? Click to set it yourself" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>${main}</b></button>`;
-  if(p.free){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Wrong? Click to set it yourself" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>Free to play</b></button><span class="src">Wikipedia lists it as free-to-play.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
   h+=`<span class="src">${rate&&p.rrp>0?`Estimated UK price, based on the US price (${usd(p.rrp)}) from <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>. UK store prices can differ.`:`Price via <a href="https://www.cheapshark.com" target="_blank" rel="noopener">CheapShark</a>.`}</span>`;
   el.innerHTML=h; $('#mPriceEdit').onclick=()=>editPrice(key,title);
 }
@@ -1003,6 +1050,23 @@ function encodeImage(file){
     c.getContext('2d').drawImage(img,0,0,c.width,c.height);res({data:c.toDataURL('image/jpeg',.9).split(',')[1],mime:'image/jpeg'});URL.revokeObjectURL(img.src);};
     img.onerror=()=>rej(new Error('Could not open that image'));img.src=URL.createObjectURL(file);});
 }
+function renderPS(){
+  const u=priceServer(); $('#psUrl').value=u;
+  $('#psInfo').innerHTML=u?'<span class="ai-ok" style="display:inline-flex"><span class="dotlive"></span>Connected. Steam games get their real UK price.</span>':'Not set up. Prices are estimated from US prices via CheapShark.';
+}
+$('#psSave').onclick=async e=>{
+  const btn=e.currentTarget; let u=$('#psUrl').value.trim().replace(/\/+$/,'');
+  if(!/^https:\/\/[^\s/]+/.test(u)) return toast('Paste the full address, starting with https://');
+  const old=btn.innerHTML; btn.innerHTML='<span class="spin"></span>'; btn.disabled=true;
+  try{
+    const r=await fetchT(u+'/price?appid=264710',{},15000); const j=await r.json();
+    if(!j.found||!(j.gbp>0)) throw new Error(j.error?('It answered, but Steam said: '+j.error):'It answered, but not with a price. Check you pasted the Game Vault code.');
+    db.settings.priceServer=u; save(); renderPS(); toast(`Working: Subnautica is £${j.gbp.toFixed(2)} on Steam UK`);
+    queueAllPrices();
+  }catch(err){ toast(err.name==='TypeError'||err.name==='AbortError'?'Couldn\'t reach it. Check the address and that you clicked Deploy.':err.message); }
+  finally{ btn.innerHTML=old; btn.disabled=false; }
+};
+$('#psClear').onclick=()=>{ delete db.settings.priceServer; save(); renderPS(); toast('Price server removed'); };
 function renderAI(){
   const {prov,key}=ai();
   $('#aiSetup').classList.toggle('hidden',!!key);
@@ -1130,7 +1194,7 @@ $('#impBtn').onclick=()=>$('#impFile').click();
 $('#impFile').onchange=async e=>{const f=e.target.files[0];e.target.value='';if(!f)return;
   try{const d=JSON.parse(await f.text());if(!Array.isArray(d.accounts)||!Array.isArray(d.games))throw 0;
     if(db.games.length&&!confirm('Replace your current library with this backup?'))return;
-    const keep={aiKey:db.settings.aiKey,aiProvider:db.settings.aiProvider,geminiModel:db.settings.geminiModel};
+    const keep={aiKey:db.settings.aiKey,aiProvider:db.settings.aiProvider,geminiModel:db.settings.geminiModel,priceServer:db.settings.priceServer};
     db={meta:{},...d,settings:{...(d.settings||{}),...keep}};save();render();toast(`Restored ${d.games.length} games`);}
   catch(_){toast("That file isn't a Game Vault backup");}};
 $('#wipe').onclick=()=>{if(!confirm('Delete all accounts and games from this browser? Download a backup first if you might want them back.'))return;
@@ -1146,7 +1210,7 @@ for(const k in db.meta) delete db.meta[k].coverPending;
   save();})();
 // keep tabs in sync: changes made in another tab show up here too
 addEventListener('storage',e=>{if(e.key===KEY){db=load();render();}});
-function render(){renderLibrary();renderAccounts();renderImportAcct();renderAI();renderCands();updScan();}
+function render(){renderLibrary();renderAccounts();renderImportAcct();renderAI();renderPS();renderCands();updScan();}
 render();
 </script>
 </body>
