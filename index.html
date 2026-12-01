@@ -79,6 +79,9 @@ select option{background:#151821}
 .pill:hover{color:var(--text)}
 .pill.on{background:var(--text);color:#0a0b10;border-color:var(--text)}
 .pill .n{opacity:.6;font-weight:500}
+.pill-sep{width:1px;align-self:stretch;background:var(--line2);margin:2px 4px}
+.pill.fix{border-color:rgba(255,181,71,.35);color:#ffcf8a}
+.pill.fix.on{background:var(--warn);border-color:var(--warn);color:#2a1a00}
 
 /* grid */
 .grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(168px,1fr));gap:22px 18px}
@@ -500,7 +503,7 @@ function pumpCovers(){
   while(coverActive<3 && coverQueue.length){
     const job=coverQueue.shift(); coverActive++;
     const m=meta(job.key);
-    findCover(job.title,m.appid,m.year).then(c=>{ const mm=meta(job.key); mm.cover=c; delete mm.coverPending; save(); paintCover(job.key); })
+    findCover(job.title,m.appid,m.year).then(c=>{ const mm=meta(job.key); mm.cover=c; delete mm.coverPending; save(); paintCover(job.key); scheduleFilterRefresh(); })
       .catch(()=>{ delete meta(job.key).coverPending; })
       .finally(()=>{ coverActive--; pumpCovers(); });
   }
@@ -570,9 +573,13 @@ function coverHTML(key,title){
   const c=db.meta[key]?.cover;
   const srcs=coverSrcs(c);
   return `<div class="ph" style="--h:${hue(title)}"><span>${esc(title)}</span></div>`+
-    (srcs.length?`<img alt="" loading="lazy" data-srcs="${esc(srcs.join('|'))}" src="${esc(srcs[0])}" onload="this.classList.add('ok')" onerror="nextSrc(this)">`:'');
+    (srcs.length?`<img alt="" loading="lazy" data-srcs="${esc(srcs.join('|'))}" src="${esc(srcs[0])}" onload="coverLoaded(this)" onerror="nextSrc(this)">`:'');
 }
-function nextSrc(img){const s=img.dataset.srcs.split('|');s.shift();if(s.length){img.dataset.srcs=s.join('|');img.src=s[0];}else img.remove();}
+const coverKeyOf=img=>img.closest('[data-cover]')?.dataset.cover||img.closest('[data-game]')?.dataset.game;
+function nextSrc(img){const s=img.dataset.srcs.split('|');s.shift();if(s.length){img.dataset.srcs=s.join('|');img.src=s[0];}
+  else{const k=coverKeyOf(img); img.remove(); if(k&&db.meta[k]&&!db.meta[k].coverFailed){db.meta[k].coverFailed=true;save();scheduleFilterRefresh();}}}
+function coverLoaded(img){img.classList.add('ok'); const k=coverKeyOf(img); if(k&&db.meta[k]?.coverFailed){delete db.meta[k].coverFailed;save();scheduleFilterRefresh();}}
+let filterT; function scheduleFilterRefresh(){ if(pill!=='nocover'&&pill!=='noprice'){ clearTimeout(filterT); filterT=setTimeout(updatePillCounts,300); return; } clearTimeout(filterT); filterT=setTimeout(renderLibrary,400); }
 function paintCover(key){
   document.querySelectorAll(`.mini[data-game="${CSS.escape(key)}"]`).forEach(el=>{const t=el.getAttribute('title');const tmp=document.createElement('div');tmp.innerHTML=miniHTML(key,t,el.className.replace('mini','').trim());el.replaceWith(tmp.firstElementChild);});
   document.querySelectorAll(`[data-cover="${CSS.escape(key)}"]`).forEach(el=>{
@@ -593,6 +600,19 @@ function groups(){
   return [...m.values()];
 }
 const statusOf=k=>db.meta[k]?.status||'backlog';
+/* "needs attention" checks */
+const noCover=k=>{const m=db.meta[k]||{}; return m.cover===null||!!m.coverFailed;};
+const hasPrice=k=>{const m=db.meta[k]||{}, p=m.price; if(m.priceManual!=null) return true; if(!p||!priceOk(p)) return false;
+  return !!(p.free||p.gbp>0||(!p.none&&p.rrp!=null));};
+function updatePillCounts(all=groups()){
+  const nAcc=g=>new Set(g.copies.map(c=>c.accountId)).size;
+  const cnt={all:all.length,dupes:all.filter(g=>nAcc(g)>1).length,nocover:all.filter(g=>noCover(g.key)).length,noprice:all.filter(g=>!hasPrice(g.key)).length};
+  Object.keys(STATUSES).forEach(s=>cnt[s]=all.filter(g=>statusOf(g.key)===s).length);
+  const main=[['all','All'],...Object.entries(STATUSES).filter(([k])=>k!=='completed'),['dupes','Owned twice+']].filter(([k])=>k==='all'||cnt[k]);
+  const fix=[['nocover','No cover'],['noprice','No price']].filter(([k])=>cnt[k]||pill===k);
+  const btn=([k,v],cls='')=>`<button class="pill ${cls} ${pill===k?'on':''}" data-p="${k}">${v}<span class="n">${cnt[k]}</span></button>`;
+  $('#pills').innerHTML=main.map(x=>btn(x)).join('')+(fix.length?`<span class="pill-sep"></span>`+fix.map(x=>btn(x,'fix')).join(''):'');
+}
 function renderLibrary(){
   queueAllPrices();
   const all=groups();
@@ -602,15 +622,12 @@ function renderLibrary(){
   $('#fAcct').innerHTML='<option value="">All accounts</option>'+db.accounts.map(a=>`<option value="${a.id}">${esc(acctLabel(a))}</option>`).join('');
   $('#fAcct').value=db.accounts.some(a=>a.id===fa)?fa:'';
   const nAcc=g=>new Set(g.copies.map(c=>c.accountId)).size;
-  const cnt={all:all.length,dupes:all.filter(g=>nAcc(g)>1).length};
-  Object.keys(STATUSES).forEach(s=>cnt[s]=all.filter(g=>statusOf(g.key)===s).length);
-  $('#pills').innerHTML=[['all','All'],...Object.entries(STATUSES).filter(([k])=>k!=='completed'),['dupes','Owned twice+']].filter(([k])=>k==='all'||cnt[k])
-    .map(([k,v])=>`<button class="pill ${pill===k?'on':''}" data-p="${k}">${v}<span class="n">${cnt[k]}</span></button>`).join('');
+  updatePillCounts(all);
 
   const q=norm($('#q').value), acc=$('#fAcct').value;
   let rows=all.filter(g=>(!q||g.key.includes(q)||g.title.toLowerCase().includes($('#q').value.toLowerCase().trim()))
     &&(!acc||g.copies.some(c=>c.accountId===acc))
-    &&(pill==='all'||(pill==='dupes'?nAcc(g)>1:statusOf(g.key)===pill)));
+    &&(pill==='all'||(pill==='dupes'?nAcc(g)>1:pill==='nocover'?noCover(g.key):pill==='noprice'?!hasPrice(g.key):statusOf(g.key)===pill)));
   const s=$('#fSort').value;
   rows.sort((a,b)=>s==='new'?b.added-a.added:s==='copies'?new Set(b.copies.map(c=>c.accountId)).size-new Set(a.copies.map(c=>c.accountId)).size||a.title.localeCompare(b.title):a.title.localeCompare(b.title));
   window._rows=rows;
@@ -757,7 +774,7 @@ const pricePending=new Map();
 function fetchPrice(key,title){ // one lookup per game at a time, shared by the panel and the background queue
   const m=meta(key);
   if(m.priceManual!=null||priceFresh(m)) return Promise.resolve();
-  if(!pricePending.has(key)) pricePending.set(key,Promise.race([lookupPrice(key,title),sleep(60000).then(()=>{throw new Error('timed out');})]).then(r=>{meta(key).price={...r,v:4};save();}).finally(()=>{pricePending.delete(key);scheduleWorth();}));
+  if(!pricePending.has(key)) pricePending.set(key,Promise.race([lookupPrice(key,title),sleep(60000).then(()=>{throw new Error('timed out');})]).then(r=>{meta(key).price={...r,v:4};save();scheduleFilterRefresh();}).finally(()=>{pricePending.delete(key);scheduleWorth();}));
   return pricePending.get(key);
 }
 /* £ value of one game, or null if unknown */
@@ -841,7 +858,7 @@ function editPrice(key,title){
   if(t===''){ delete m.priceManual; delete m.price; }
   else if(t==='free'||t==='0'){ m.priceManual=0; }
   else { const n=parseFloat(t); if(!(n>0)) return toast('That doesn\'t look like a price'); m.priceManual=Math.round(n*100)/100; }
-  save(); showPrice(key,title); scheduleWorth();
+  save(); showPrice(key,title); scheduleWorth(); renderLibrary();
 }
 function openGame(key){
   const g=groups().find(x=>x.key===key); if(!g) return closeModal();
@@ -874,8 +891,8 @@ function openGame(key){
   $('#mRename').onclick=()=>{const t=prompt('Game title',g.title);if(!t||!t.trim())return;const nk=norm(t);
     g.copies.forEach(c=>c.title=t.trim()); if(nk!==key){db.meta[nk]={...(db.meta[key]||{}),...(db.meta[nk]||{}),cover:db.meta[nk]?.cover};if(db.meta[nk].cover===undefined)delete db.meta[nk].cover;}
     save();render();openGame(nk);};
-  $('#mFind').onclick=async()=>{const b=$('#mFind');b.innerHTML='<span class="spin"></span>';const url=await findCover(g.title,meta(key).appid,meta(key).year);meta(key).cover=url;delete meta(key).coverCustom;save();paintCover(key);b.textContent='Find cover';toast(url?'Cover updated':'No cover found, try Use URL');};
-  $('#mUrl').onclick=()=>{const u=prompt('Paste an image URL for the cover (right-click an image → Copy image address)');if(!u)return;if(!/^https?:\/\//.test(u.trim()))return toast('That needs to be a web link');meta(key).cover=u.trim();meta(key).coverCustom=true;save();paintCover(key);};
+  $('#mFind').onclick=async()=>{const b=$('#mFind');b.innerHTML='<span class="spin"></span>';const url=await findCover(g.title,meta(key).appid,meta(key).year);meta(key).cover=url;delete meta(key).coverCustom;delete meta(key).coverFailed;save();paintCover(key);renderLibrary();b.textContent='Find cover';toast(url?'Cover updated':'No cover found, try Use URL');};
+  $('#mUrl').onclick=()=>{const u=prompt('Paste an image URL for the cover (right-click an image → Copy image address)');if(!u)return;if(!/^https?:\/\//.test(u.trim()))return toast('That needs to be a web link');meta(key).cover=u.trim();meta(key).coverCustom=true;delete meta(key).coverFailed;save();paintCover(key);renderLibrary();};
   document.onkeydown=e=>{if(e.key==='Escape')closeModal();};
 }
 function closeModal(){$('#modalRoot').innerHTML='';document.onkeydown=null;}
