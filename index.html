@@ -838,7 +838,11 @@ async function showPrice(key,title){
   const m=meta(key);
   if(m.priceManual!=null){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Click to change" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>${m.priceManual===0?'Free':'£'+m.priceManual.toFixed(2)}</b></button><span class="src">Set by you. Click to change.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
   if(!priceFresh(m)){ el.innerHTML='<span class="muted" style="display:inline-flex;gap:8px;align-items:center"><span class="spin"></span> Looking up price…</span>';
-    try{ await fetchPrice(key,title); }catch(e){ if(el.isConnected){ el.innerHTML=(e&&e.blocked?`<span class="muted">The price site is refusing requests until ${new Date(csPausedUntil()).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}.</span>`:'<span class="muted">Couldn\'t reach the price site.</span>')+' <button class="btn ghost sm" id="mPriceRetry">Try again</button>'; $('#mPriceRetry').onclick=()=>showPrice(key,title); } return; } }
+    try{ await fetchPrice(key,title); }catch(e){ if(el.isConnected){
+      const why=e&&e.blocked?`The price site is refusing requests until ${new Date(csPausedUntil()).toLocaleTimeString('en-GB',{hour:'2-digit',minute:'2-digit'})}.`:'Couldn\'t reach the price site.';
+      const detail=e&&!e.blocked&&e.message?` <span style="font-size:11.5px;color:var(--dim)">(${esc(e.message)})</span>`:'';
+      el.innerHTML=`<span class="muted">${why}${detail}</span> <button class="btn sm" id="mPriceSet">Set price</button> <button class="btn ghost sm" id="mPriceRetry">Try again</button>`;
+      $('#mPriceSet').onclick=()=>editPrice(key,title); $('#mPriceRetry').onclick=()=>showPrice(key,title); } return; } }
   if(!el.isConnected||$('#mTitle')?.textContent!==title) return;
   const p=m.price, rate=await usdToGbp();
   if(p.gbp>0){ el.innerHTML=`<button class="rrp" id="mPriceEdit" title="Wrong? Click to set it yourself" style="cursor:pointer;color:inherit"><span class="lbl">RRP</span><b>£${p.gbp.toFixed(2)}</b></button><span class="src">Full price on the Steam UK store.</span>`; $('#mPriceEdit').onclick=()=>editPrice(key,title); return; }
